@@ -14,6 +14,29 @@ The green square marks the move selected by minimax. The terminal prints its
 row and column in preview order. Press Space to accept the current layout
 or Esc to close the preview.
 
+For robot turns, upload the updated arudinoNano/panTilt/panTilt.ino to the
+Nano connected to the PCA9685. It uses the Adafruit PWM Servo Driver
+Library. Channel 0 is pan, channel 1 is tilt, and channel 2 presses the
+button. Pan and tilt travel stays within the bench sketch's 287 to 327
+tick range. The actuator linkage assumes 307 ticks is its retracted position.
+
+Install pyserial with python -m pip install pyserial, close Arduino Serial
+Monitor, and run python main.py --aim-port COM4. With the preview focused,
+tap Space once to play the green square. The mount aligns the square with
+the white cross, waits for a stable reading, then gradually presses and
+retracts once. If the square shifts out of alignment during the press,
+the actuator retracts and the camera waits for the mount to settle.
+The preview stays open for the next turn. Esc closes the preview. The
+mount searches its travel range when it starts without a board in view.
+During aiming, it corrects the servo directions using camera feedback and
+backs out of a step if it loses the board. If it cannot recover the board
+or center the square, it cancels the turn before pressing.
+
+The default channel 2 stroke is 307 to 327 ticks and back to 307. It goes
+opposite the first stroke of the bench sweep. Use --invert-press to switch
+the stroke to 287 ticks if the linkage requires it. The --invert-pan and
+--invert-tilt options reverse the starting direction for that axis.
+
 X goes first by default. For a staged position, supply the player to move,
 for example python main.py --image testImages/testImage.jpg --turn O.
 Finished games have no recommended square.

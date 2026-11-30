@@ -1,6 +1,7 @@
 from collections import deque
 from io import BytesIO
 from itertools import combinations
+from os import name as os_name
 from pathlib import Path
 from time import monotonic
 
@@ -529,6 +530,12 @@ def draw_overlay(frame, to_image, move=None):
     return preview
 
 
+def _move_center(move, to_image):
+    row, column = move
+    cell_center = np.float32([[[(column + 0.5) * CELL_SIZE, (row + 0.5) * CELL_SIZE]]])
+    return cv2.perspectiveTransform(cell_center, to_image)[0, 0]
+
+
 def _recommend(board, recommend_move):
     if recommend_move is None or any("?" in row for row in board):
         return None, None
@@ -555,8 +562,11 @@ def _report_board(board, recommend_move, move, move_error):
     print("\n".join(lines) + "\n", flush=True)
 
 
-def detect_board(camera_index=0, image_path=None, recommend_move=None):
-    """Preview the live board or a still image. Space accepts a confirmed layout."""
+def detect_board(camera_index=0, image_path=None, recommend_move=None, *, mount=None):
+    """Preview the board and let Space accept a layout or start a robot turn."""
+    if mount is not None and image_path is not None:
+        raise ValueError("A robot turn requires the live camera.")
+
     camera = None
     if image_path is None:
         camera = cv2.VideoCapture(camera_index)
@@ -571,7 +581,17 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None):
     board = reported = preview = None
     report_at = float("-inf")
     move = move_error = None
-    print("Press Space to accept the layout or Esc to close the preview.", flush=True)
+    space_armed = True
+    last_space_at = float("-inf")
+    get_key_state = None
+    if mount is not None and os_name == "nt":
+        from ctypes import windll
+
+        get_key_state = windll.user32.GetAsyncKeyState
+    if mount is None:
+        print("Press Space to accept the layout or Esc to close the preview.", flush=True)
+    else:
+        print("Press Space to play the green square or Esc to close the preview.", flush=True)
 
     try:
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
@@ -579,6 +599,7 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None):
         while True:
             if camera is not None or preview is None:
                 now = monotonic()
+                reading = target = None
                 if camera is not None:
                     ok, frame = camera.read()
                     if not ok:
@@ -602,9 +623,9 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None):
                 else:
                     if fresh:
                         grid, to_image = _rectify(frame, crossings)
-                        reading = read_board(grid)
+                        reading = tuple(tuple(row) for row in read_board(grid))
                         if camera is None:
-                            updated = tuple(tuple(row) for row in reading)
+                            updated = reading
                         else:
                             updated = consensus.update(reading, now)
                         if updated != board:
@@ -613,7 +634,14 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None):
                     else:
                         to_image = cv2.getPerspectiveTransform(GRID_CROSSINGS, crossings)
 
-                    preview = draw_overlay(frame, to_image, move)
+                    shown_move = mount.move if mount is not None and mount.move is not None else move
+                    if mount is not None and fresh and shown_move is not None:
+                        target = _move_center(shown_move, to_image)
+                        height, width = frame.shape[:2]
+                        if not (0 <= target[0] < width and 0 <= target[1] < height):
+                            target = None
+
+                    preview = draw_overlay(frame, to_image, shown_move)
                     if board != reported:
                         complete = all("?" not in row for row in board)
                         any_known = any(cell != "?" for row in board for cell in row)
@@ -622,6 +650,10 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None):
                             _report_board(board, recommend_move, move, move_error)
                             reported, report_at = board, now
 
+                if mount is not None:
+                    height, width = frame.shape[:2]
+                    cv2.drawMarker(preview, (width // 2, height // 2), (255, 255, 255),
+                                   cv2.MARKER_CROSS, 16, 2, cv2.LINE_AA)
                 cv2.imshow(WINDOW, preview)
             key = cv2.waitKey(1 if camera is not None else 25)
             try:
@@ -630,6 +662,22 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None):
                 return None
             if visible < 1 or key == 27:
                 return None
+            if mount is not None:
+                now = monotonic()
+                if key == ord(" "):
+                    if space_armed and mount.move is None:
+                        if move is not None and reading == board and target is not None:
+                            mount.start(board, move, now)
+                        else:
+                            print("Waiting for a clear board with a legal move.", flush=True)
+                    space_armed = False
+                    last_space_at = now
+                elif get_key_state is not None:
+                    space_armed = not (get_key_state(ord(" ")) & 0x8000)
+                elif now - last_space_at >= 1:
+                    space_armed = True
+                mount.update(board, reading, target, frame.shape, now, grid_visible=crossings is not None)
+                continue
             if key == ord(" "):
                 if fresh and board is not None and all("?" not in row for row in board):
                     if move_error is not None:
