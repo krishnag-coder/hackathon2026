@@ -48,11 +48,11 @@ def minimax(cells, player):
     return max(scores) if player == "X" else min(scores)
 
 
-def find_best_move(board):
+def find_best_move(board, *, player=None):
     """Return the best move as a zero-based (row, column) pair.
 
-    The board has three rows of X, O, or '.' cells. X moves first. Return None
-    for a finished game and raise ValueError for an invalid board.
+    Infer the turn under standard X-first rules, or analyze a setup with an
+    explicit player. Return None for a finished game.
     """
     if len(board) != 3 or any(len(row) != 3 for row in board):
         raise ValueError("Expected a 3 by 3 board.")
@@ -61,19 +61,24 @@ def find_best_move(board):
     if any(cell not in (EMPTY, "X", "O") for cell in cells):
         raise ValueError("Board cells must be X, O, or '.' for empty.")
 
-    x_count, o_count = cells.count("X"), cells.count("O")
     x_won, o_won = has_won(cells, "X"), has_won(cells, "O")
-    if (
-        x_count - o_count not in (0, 1)
-        or (x_won and (o_won or x_count != o_count + 1))
-        or (o_won and x_count != o_count)
-    ):
-        raise ValueError("The detected board is invalid for a game where X goes first.")
+    if player is None:
+        x_count, o_count = cells.count("X"), cells.count("O")
+        if (
+            x_count - o_count not in (0, 1)
+            or (x_won and (o_won or x_count != o_count + 1))
+            or (o_won and x_count != o_count)
+        ):
+            raise ValueError("The board is invalid under X-first rules. Use --turn X or --turn O for a staged layout.")
+        player = "X" if x_count == o_count else "O"
+    elif player not in ("X", "O"):
+        raise ValueError("The player must be X or O.")
+    elif x_won and o_won:
+        raise ValueError("The detected board has two winners.")
+
     if x_won or o_won or EMPTY not in cells:
         return None
 
-    # X goes first. Equal counts mean it's X's turn. One extra X means O's turn.
-    player = "X" if x_count == o_count else "O"
     next_player = "O" if player == "X" else "X"
     scores_by_move = {}
     for index in MOVE_ORDER:
