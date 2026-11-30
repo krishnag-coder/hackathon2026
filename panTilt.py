@@ -61,11 +61,14 @@ class PanTilt:
         self.press_deadline = None
         self.press_unstable_since = None
         self.press_abort_sent = False
+        self.awaiting_board_after_press = False
         self.next_step = 0.0
         self.centered_since = None
         self.centered_frames = 0
         self.feedback = None
         self.recovery_until = None
+        self.aim_paused_at = None
+        self.blocked_step = None
         self.retried_axes = set()
         self.missing_since = None
         self.search = None
@@ -78,6 +81,7 @@ class PanTilt:
         self.aim_deadline = now + AIM_TIMEOUT_SECONDS
         self.next_step = max(self.next_step, now)
         self.feedback = self.recovery_until = None
+        self.aim_paused_at = self.blocked_step = None
         self.retried_axes.clear()
         self._reset_center()
         row, column = move
@@ -91,6 +95,7 @@ class PanTilt:
         self.move = None
         self.board = None
         self.press_deadline = None
+        self.awaiting_board_after_press = False
         self.feedback = self.recovery_until = None
         print(message, flush=True)
 
@@ -118,7 +123,7 @@ class PanTilt:
         while self.search and self.position == self.search[0]:
             self.search.popleft()
             if not self.search:
-                print("The mount could not find a board within its travel limits.", flush=True)
+                print("No board found within the mount's travel limits. Waiting for it to return.", flush=True)
                 return
         if self.search:
             self._move_toward(self.search[0], now)
@@ -127,12 +132,12 @@ class PanTilt:
         step = self.feedback
         self._move_toward(step.previous_position, now)
         self.feedback = None
-        if step.axis in self.retried_axes:
-            self._finish("Turn cancelled. The mount returned to its last tracked position.")
-            return
-        self.retried_axes.add(step.axis)
-        self.directions[step.axis] *= -1
         self.recovery_until = now + RECOVERY_SECONDS
+        if step.axis in self.retried_axes:
+            self.blocked_step = step
+        else:
+            self.retried_axes.add(step.axis)
+            self.directions[step.axis] *= -1
         print("Restored the previous camera position. Reacquiring the board.", flush=True)
 
     def _update_press(self, target, frame_shape, now):
@@ -141,11 +146,12 @@ class PanTilt:
             if reply in (b"PRESS_DONE", b"PRESS_CANCELLED"):
                 self.next_step = now + POST_PRESS_SETTLE_SECONDS
                 self.missing_since = None
-                message = (
-                    "Turn complete. Press-and-retract cycle finished."
-                    if reply == b"PRESS_DONE" else "Actuator retracted after the square shifted."
-                )
-                self._finish(message)
+                if reply == b"PRESS_DONE":
+                    self._finish("Turn complete. Press-and-retract cycle finished.")
+                else:
+                    self.press_deadline = None
+                    self.awaiting_board_after_press = True
+                    print("Actuator retracted. Waiting to see the board again.", flush=True)
                 return
             self._unexpected_reply(reply, "confirm actuator retraction")
         if now >= self.press_deadline:
@@ -174,24 +180,30 @@ class PanTilt:
         if self.press_deadline is not None:
             self._update_press(target, frame_shape, now)
             return
+        if self.awaiting_board_after_press:
+            self._search_for_board(grid_visible, now)
+            if now >= self.next_step and board is not None and reading == board and all("?" not in row for row in board):
+                self._finish("Board reacquired after retraction. Button contact was not confirmed.")
+            return
 
         if board != self.board and board is not None and all("?" not in row for row in board):
             self._finish("Turn cancelled because the board changed.")
             return
-        if now >= self.aim_deadline:
-            if self.feedback is not None:
-                self._move_toward(self.feedback.previous_position, now)
-            self._finish("Turn cancelled because the square could not be centered.")
-            return
         if board != self.board or reading != self.board or target is None:
             self._reset_center()
+            if self.aim_paused_at is None:
+                self.aim_paused_at = now
             if self.feedback is not None and (not grid_visible or now >= self.feedback.deadline):
                 self._restore_view(now)
-            elif self.feedback is None and not grid_visible and (
+            elif self.feedback is None and (
                 self.recovery_until is None or now >= self.recovery_until
             ):
-                self._finish("Turn cancelled because the board was lost.")
+                self._search_for_board(grid_visible, now)
             return
+        self._search_for_board(True, now)
+        if self.aim_paused_at is not None:
+            self.aim_deadline += now - self.aim_paused_at
+            self.aim_paused_at = None
         if now < self.next_step:
             return
 
@@ -211,6 +223,15 @@ class PanTilt:
 
         axis = 0 if abs(errors[0]) >= abs(errors[1]) else 1
         error = errors[axis]
+        if self.blocked_step is not None:
+            blocked = self.blocked_step
+            if abs(error) > DEADBAND and axis == blocked.axis and abs(error - blocked.previous_error) < DEADBAND:
+                self.aim_deadline = now + AIM_TIMEOUT_SECONDS
+                return
+            self.blocked_step = None
+        if now >= self.aim_deadline:
+            self._finish("Turn cancelled because the square could not be centered.")
+            return
         if abs(error) <= DEADBAND:
             if self.centered_since is None:
                 self.centered_since = now

@@ -25,12 +25,14 @@ Monitor, and run python main.py --aim-port COM4. With the preview focused,
 tap Space once to play the green square. The mount aligns the square with
 the white cross, waits for a stable reading, then gradually presses and
 retracts once. If the square shifts out of alignment during the press,
-the actuator retracts and the camera waits for the mount to settle.
+the actuator retracts and the camera waits for a clear view again. An
+interrupted press is checked before taking another turn.
 The preview stays open for the next turn. Esc closes the preview. The
 mount searches its travel range when it starts without a board in view.
 During aiming, it corrects the servo directions using camera feedback and
-backs out of a step if it loses the board. If it cannot recover the board
-or center the square, it cancels the turn before pressing.
+backs out of a step if it loses the board. The turn stays pending while it
+searches or waits. It resumes on the same board layout without another
+Space press.
 
 The default channel 2 stroke is 307 to 327 ticks and back to 307. It goes
 opposite the first stroke of the bench sweep. Use --invert-press to switch
