@@ -14,6 +14,10 @@ constexpr int PAN_MAX = 327;
 constexpr int TILT_MIN = 287;
 constexpr int TILT_MAX = 327;
 constexpr long MAX_STEP = 3;
+// Hard limits for the SAFE pose sent by Python (matches SAFE_LIMITS in config.py).
+// Wider than the aiming range so the turret can point down at the floor.
+constexpr long SAFE_LIMIT_MIN = 205;
+constexpr long SAFE_LIMIT_MAX = 410;
 // The default stroke goes toward 327, opposite the first move of the bench sweep.
 constexpr uint16_t PRESS_HOME_TICKS = 307;
 constexpr uint16_t PRESS_TRAVEL_TICKS = 20;
@@ -168,7 +172,51 @@ void servicePress() {
   }
 }
 
+// Parse "<a> <b>" with both values inside [minimum, maximum].
+bool parsePair(const char *start, long &a, long &b, long minimum, long maximum) {
+  char *end;
+  a = strtol(start, &end, 10);
+  if (end == start || *end != ' ') {
+    return false;
+  }
+  const char *second = end + 1;
+  b = strtol(second, &end, 10);
+  return end != second && *end == '\0' && a >= minimum && a <= maximum && b >= minimum && b <= maximum;
+}
+
+// SAFE <pan> <tilt>: abandon any press, pull the trigger servo home at once,
+// and point the turret at the floor. Accepted even while a press is running.
+void handleSafe() {
+  long pan, tilt;
+  if (!parsePair(command + 5, pan, tilt, SAFE_LIMIT_MIN, SAFE_LIMIT_MAX)) {
+    Serial.println(F("BAD_COMMAND"));
+    return;
+  }
+  if (!driverReady) {
+    Serial.println(F("DRIVER_ERROR"));
+    return;
+  }
+  pressPhase = PressPhase::Idle;
+  pressFailed = pressCancelled = false;
+  bool ok = driver.setPWM(PRESS_CHANNEL, 0, PRESS_HOME_TICKS) == 0;
+  if (ok) {
+    pressPosition = PRESS_HOME_TICKS;
+  }
+  ok = setAxis(PAN_CHANNEL, panTicks, pan) && ok;
+  ok = setAxis(TILT_CHANNEL, tiltTicks, tilt) && ok;
+  if (!ok) {
+    driverReady = false;
+    Serial.println(F("DRIVER_ERROR"));
+    return;
+  }
+  Serial.println(F("SAFE_OK"));
+}
+
 void handleCommand() {
+  if (strncmp(command, "SAFE ", 5) == 0) {
+    handleSafe();
+    return;
+  }
   if (strcmp(command, "ABORT_PRESS") == 0) {
     if (pressPhase == PressPhase::Homing || pressPhase == PressPhase::Extending ||
         pressPhase == PressPhase::Holding) {
@@ -189,7 +237,7 @@ void handleCommand() {
       driverReady = true;
     }
     if (driverReady) {
-      Serial.println(F("PAN_TILT_READY 4"));
+      Serial.println(F("PAN_TILT_READY 5"));
     } else {
       reportDriverError();
     }
@@ -200,6 +248,16 @@ void handleCommand() {
     return;
   }
   if (strcmp(command, "POS") == 0) {
+    reportPosition();
+    return;
+  }
+  // HOME: leave the safe pose for the center of the aiming range.
+  if (strcmp(command, "HOME") == 0) {
+    if (!setAxis(PAN_CHANNEL, panTicks, CENTER_TICKS) || !setAxis(TILT_CHANNEL, tiltTicks, CENTER_TICKS)) {
+      driverReady = false;
+      Serial.println(F("DRIVER_ERROR"));
+      return;
+    }
     reportPosition();
     return;
   }
@@ -216,17 +274,8 @@ void handleCommand() {
     return;
   }
 
-  char *end;
-  const char *panStart = command + 5;
-  const long pan = strtol(panStart, &end, 10);
-  if (end == panStart || *end != ' ') {
-    Serial.println(F("BAD_COMMAND"));
-    return;
-  }
-  const char *tiltStart = end + 1;
-  const long tilt = strtol(tiltStart, &end, 10);
-  if (end == tiltStart || *end != '\0' || pan < -MAX_STEP || pan > MAX_STEP ||
-      tilt < -MAX_STEP || tilt > MAX_STEP) {
+  long pan, tilt;
+  if (!parsePair(command + 5, pan, tilt, -MAX_STEP, MAX_STEP)) {
     Serial.println(F("BAD_COMMAND"));
     return;
   }

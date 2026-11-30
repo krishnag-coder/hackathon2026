@@ -1,0 +1,17 @@
+{
+  "_comment": "Edit this file during calibration. See config.py for what each key does.",
+  "turn": "X",
+  "camera": 1,
+  "gun_above_camera_cm": 10.2,
+  "aim_offset_cm_x": 0.0,
+  "aim_offset_cm_y": 0.0,
+  "safe_pan": 307,
+  "safe_tilt": 287,
+  "invert_pan": false,
+  "invert_tilt": false,
+  "invert_press": false,
+  "give_up_seconds": 55,
+  "unknown_fallback_seconds": 15,
+  "press_lockout_seconds": 5,
+  "log_dir": "logs"
+}

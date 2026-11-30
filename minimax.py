@@ -1,6 +1,8 @@
 from functools import lru_cache
 
 EMPTY = "."
+# A square the camera could not read. It is never played and counts for nobody.
+BLOCKED = "#"
 # The 3 x 3 board is flattened left to right, top to bottom. These index
 # triples represent the three rows, three columns, and two diagonals.
 WINNING_LINES = (
@@ -58,8 +60,8 @@ def find_best_move(board, *, player=None):
         raise ValueError("Expected a 3 by 3 board.")
 
     cells = tuple(cell for row in board for cell in row)
-    if any(cell not in (EMPTY, "X", "O") for cell in cells):
-        raise ValueError("Board cells must be X, O, or '.' for empty.")
+    if any(cell not in (EMPTY, BLOCKED, "X", "O") for cell in cells):
+        raise ValueError("Board cells must be X, O, '#' for unreadable, or '.' for empty.")
 
     x_won, o_won = has_won(cells, "X"), has_won(cells, "O")
     if player is None:

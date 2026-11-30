@@ -1,4 +1,5 @@
 from collections import deque
+from dataclasses import dataclass
 from io import BytesIO
 from itertools import combinations
 from os import name as os_name
@@ -8,9 +9,17 @@ from time import monotonic
 import cv2
 import numpy as np
 
+from config import Config
+from minimax import BLOCKED
+from panTilt import FIRED, TIMEOUT, UNCONFIRMED
+from turnLog import square_number
+
 WINDOW = "Board Debug Overlay"
 # The corrected image is 360 x 360 pixels, with nine equal 120 x 120 cells.
 CELL_SIZE = 120
+# Real squares are 30 cm, so the corrected image has 4 pixels per cm.
+CELL_CM = 30.0
+PIXELS_PER_CM = CELL_SIZE / CELL_CM
 BOARD_SIZE = 3 * CELL_SIZE
 STABLE_FRAMES = 3
 FRAME_WINDOW = 5
@@ -530,15 +539,27 @@ def draw_overlay(frame, to_image, move=None):
     return preview
 
 
-def _move_center(move, to_image):
+def _aim_point(move, to_image, settings):
+    """Return the image point the camera must center so the dart hits the square.
+
+    The barrel is above the camera, so the camera aims below the square's
+    center by that distance. Working in board centimeters keeps this
+    correction right at any distance and viewing angle.
+    """
     row, column = move
-    cell_center = np.float32([[[(column + 0.5) * CELL_SIZE, (row + 0.5) * CELL_SIZE]]])
-    return cv2.perspectiveTransform(cell_center, to_image)[0, 0]
+    x = (column + 0.5) * CELL_SIZE + settings.aim_offset_cm_x * PIXELS_PER_CM
+    y = (row + 0.5) * CELL_SIZE + (settings.gun_above_camera_cm + settings.aim_offset_cm_y) * PIXELS_PER_CM
+    return cv2.perspectiveTransform(np.float32([[[x, y]]]), to_image)[0, 0]
 
 
-def _recommend(board, recommend_move):
-    if recommend_move is None or any("?" in row for row in board):
+def _recommend(board, recommend_move, allow_unknown=False):
+    """Run the strategy. With allow_unknown, unreadable squares are never played."""
+    if recommend_move is None or board is None:
         return None, None
+    if any("?" in row for row in board):
+        if not allow_unknown:
+            return None, None
+        board = tuple(tuple(BLOCKED if cell == "?" else cell for cell in row) for row in board)
     try:
         return recommend_move([list(row) for row in board]), None
     except ValueError as error:
@@ -554,7 +575,7 @@ def _report_board(board, recommend_move, move, move_error):
             lines.append(f"No recommendation. {move_error}")
         elif move is not None:
             row, column = move
-            lines.append(f"Optimal move: row {row + 1}, column {column + 1}")
+            lines.append(f"Optimal move: square {square_number(move)} (row {row + 1}, column {column + 1})")
         elif any("?" in row for row in board):
             lines.append("Waiting for a clear layout.")
         else:
@@ -562,10 +583,77 @@ def _report_board(board, recommend_move, move, move_error):
     print("\n".join(lines) + "\n", flush=True)
 
 
-def detect_board(camera_index=0, image_path=None, recommend_move=None, *, mount=None):
+@dataclass
+class Turn:
+    """One press of the turn button, from the press until a shot or give-up."""
+    pressed_at: float
+    board: tuple | None = None
+    move: tuple | None = None
+    attempts: int = 0
+    attempt_active: bool = False
+
+
+def _advance_turn(turn, mount, board, reading, move, recommend_move, aim_target, settings, turn_log, now):
+    """Keep a pressed turn going until one dart is fired or time runs out.
+
+    The press is remembered, so the team never has to press twice (which the
+    rules penalize). Returns the turn, or None once it has ended and been logged.
+    """
+    elapsed = now - turn.pressed_at
+
+    def end(result, seconds_to_fire=None):
+        if turn_log is not None:
+            turn_log.record(turn.board or board, turn.move, seconds_to_fire, turn.attempts, result)
+        return None
+
+    if turn.attempt_active:
+        if mount.move is not None:
+            if elapsed >= settings.give_up_seconds:
+                mount.cancel("Turn time almost up. Stopping without firing.")
+            return turn
+        # The mount finished this attempt. Decide what happened.
+        turn.attempt_active = False
+        fire_time = mount.fired_at - turn.pressed_at if mount.fired_at is not None else None
+        if mount.result == FIRED:
+            return end("FIRED", fire_time)
+        if mount.result == UNCONFIRMED:
+            # Never press again: a second dart would void the turn.
+            return end("PRESS_INTERRUPTED", fire_time)
+        if mount.result == TIMEOUT:
+            return end("TIMEOUT")
+        print("Retrying the shot.", flush=True)
+
+    if elapsed >= settings.give_up_seconds:
+        print("Turn time almost up. No shot fired.", flush=True)
+        return end("TIMEOUT")
+
+    choice = None
+    if board is not None and all("?" not in row for row in board):
+        choice = move
+    elif board is not None and elapsed >= settings.unknown_fallback_seconds:
+        # Some squares stay unreadable (a dart, glare, the referee's arm).
+        # Rather than time out, play the best square among those we can read.
+        choice, _ = _recommend(board, recommend_move, allow_unknown=True)
+        if choice is not None and turn.attempts == 0:
+            print("Some squares are unreadable. Playing among the readable ones.", flush=True)
+    if choice is None:
+        return turn
+    row, column = choice
+    # Start only when this frame also shows the chosen square as empty.
+    if reading is None or reading[row][column] != "." or aim_target(choice) is None:
+        return turn
+    mount.start(board, choice, now)
+    turn.board, turn.move = board, choice
+    turn.attempts += 1
+    turn.attempt_active = True
+    return turn
+
+
+def detect_board(camera_index=0, image_path=None, recommend_move=None, *, mount=None, settings=None, turn_log=None):
     """Preview the board and let Space accept a layout or start a robot turn."""
     if mount is not None and image_path is not None:
         raise ValueError("A robot turn requires the live camera.")
+    settings = settings or Config()
 
     camera = None
     if image_path is None:
@@ -581,8 +669,12 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None, *, mount=
     board = reported = preview = None
     report_at = float("-inf")
     move = move_error = None
+    fresh = False
+    view = None
     space_armed = True
     last_space_at = float("-inf")
+    turn = None
+    lockout_until = float("-inf")
     get_key_state = None
     if mount is not None and os_name == "nt":
         from ctypes import windll
@@ -591,7 +683,15 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None, *, mount=
     if mount is None:
         print("Press Space to accept the layout or Esc to close the preview.", flush=True)
     else:
-        print("Press Space to play the green square or Esc to close the preview.", flush=True)
+        print("Press Space once per turn to play. Esc closes the preview.", flush=True)
+
+    def aim_target(chosen):
+        """Aim point for a move in this frame, or None without a fresh in-view grid."""
+        if view is None or chosen is None:
+            return None
+        point = _aim_point(chosen, view, settings)
+        height, width = frame.shape[:2]
+        return point if 0 <= point[0] < width and 0 <= point[1] < height else None
 
     try:
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
@@ -599,11 +699,15 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None, *, mount=
         while True:
             if camera is not None or preview is None:
                 now = monotonic()
-                reading = target = None
+                reading = view = None
                 if camera is not None:
                     ok, frame = camera.read()
                     if not ok:
-                        raise RuntimeError("Could not read an image from the webcam.")
+                        # Camera disconnected: log, stop, and let connect_pan_tilt
+                        # return the turret to the safe position on the way out.
+                        if turn is not None and turn_log is not None:
+                            turn_log.record(turn.board or board, turn.move, None, turn.attempts, "CAMERA_LOST")
+                        raise RuntimeError("Camera disconnected. Stopping and moving to the safe position.")
                     frame = cv2.rotate(frame, cv2.ROTATE_180)
                     fresh = tracker.update(frame, now)
                     crossings = tracker.crossings
@@ -623,6 +727,7 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None, *, mount=
                 else:
                     if fresh:
                         grid, to_image = _rectify(frame, crossings)
+                        view = to_image
                         reading = tuple(tuple(row) for row in read_board(grid))
                         if camera is None:
                             updated = reading
@@ -635,13 +740,13 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None, *, mount=
                         to_image = cv2.getPerspectiveTransform(GRID_CROSSINGS, crossings)
 
                     shown_move = mount.move if mount is not None and mount.move is not None else move
-                    if mount is not None and fresh and shown_move is not None:
-                        target = _move_center(shown_move, to_image)
-                        height, width = frame.shape[:2]
-                        if not (0 <= target[0] < width and 0 <= target[1] < height):
-                            target = None
-
                     preview = draw_overlay(frame, to_image, shown_move)
+                    if mount is not None and shown_move is not None:
+                        # Red dot: where the camera steers to. It sits below the
+                        # square by the barrel height so the dart lands on center.
+                        point = _aim_point(shown_move, to_image, settings)
+                        if np.all(np.isfinite(point)):
+                            cv2.circle(preview, tuple(int(v) for v in np.rint(point)), 5, (40, 40, 230), -1, cv2.LINE_AA)
                     if board != reported:
                         complete = all("?" not in row for row in board)
                         any_known = any(cell != "?" for row in board for cell in row)
@@ -654,6 +759,9 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None, *, mount=
                     height, width = frame.shape[:2]
                     cv2.drawMarker(preview, (width // 2, height // 2), (255, 255, 255),
                                    cv2.MARKER_CROSS, 16, 2, cv2.LINE_AA)
+                    if turn is not None:
+                        cv2.putText(preview, f"TURN {now - turn.pressed_at:4.1f}s", (12, 30),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (40, 40, 230), 2, cv2.LINE_AA)
                 cv2.imshow(WINDOW, preview)
             key = cv2.waitKey(1 if camera is not None else 25)
             try:
@@ -665,18 +773,31 @@ def detect_board(camera_index=0, image_path=None, recommend_move=None, *, mount=
             if mount is not None:
                 now = monotonic()
                 if key == ord(" "):
-                    if space_armed and mount.move is None:
-                        if move is not None and reading == board and target is not None:
-                            mount.start(board, move, now)
+                    if space_armed:
+                        # One press per turn. Extra presses during a turn, or just
+                        # after one, are ignored so we never fire on the other team's turn.
+                        if turn is not None or mount.move is not None or now < lockout_until:
+                            print("Extra button press ignored.", flush=True)
                         else:
-                            print("Waiting for a clear board with a legal move.", flush=True)
+                            turn = Turn(pressed_at=now)
+                            print("Turn button pressed. Turn started.", flush=True)
+                            if mount.at_safe:
+                                mount.leave_safe(now)
                     space_armed = False
                     last_space_at = now
                 elif get_key_state is not None:
                     space_armed = not (get_key_state(ord(" ")) & 0x8000)
                 elif now - last_space_at >= 1:
                     space_armed = True
-                mount.update(board, reading, target, frame.shape, now, grid_visible=crossings is not None)
+
+                if turn is not None:
+                    turn = _advance_turn(
+                        turn, mount, board, reading, move, recommend_move, aim_target, settings, turn_log, now,
+                    )
+                    if turn is None:
+                        lockout_until = now + settings.press_lockout_seconds
+                mount.update(board, aim_target(mount.move), frame.shape, now,
+                             grid_visible=crossings is not None, turn_active=turn is not None)
                 continue
             if key == ord(" "):
                 if fresh and board is not None and all("?" not in row for row in board):

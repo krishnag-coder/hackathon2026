@@ -51,3 +51,49 @@ the photo once and displays its result immediately.
 
 For the separate USB-only Nano status check, run
 python main.py --nano-status COM3 with the serialProbe sketch loaded.
+
+==========================================================================
+COMPETITION MODE (rules checklist)
+==========================================================================
+
+1. Upload arudinoNano/panTilt/panTilt.ino (firmware version 5). Older
+   sketches are refused because they lack SAFE and HOME.
+2. Edit config.json (the only file the rules let us change at calibration):
+     turn                 Our side this game, "X" or "O". REQUIRED. The
+                          first move alternates each game, so change it
+                          (or pass --turn) before every game.
+     gun_above_camera_cm  Barrel height above the camera lens (4 in = 10.2).
+                          The camera aims this far BELOW the square's
+                          center so the dart lands on the center. The red
+                          dot in the preview shows the camera aim point.
+     aim_offset_cm_x/_y   Fine trim from test shots, in cm on the board.
+                          Dart hit 3 cm left of center -> aim_offset_cm_x 3.
+                          Dart hit 2 cm high -> aim_offset_cm_y 2.
+     safe_pan/safe_tilt   Servo ticks (205-410) for the safe pose, pointing
+                          at the floor. CHECK which tilt direction is down
+                          on your mount before the first match.
+3. Run:  python main.py --aim-port COM4
+   The turret goes to the safe pose and waits. Nothing moves until the
+   turn button (Space, preview window focused) is pressed.
+
+Turn behaviour
+- One Space press starts the turn. The press is remembered: if the board
+  is not readable yet, the turret keeps trying. Never press twice.
+- Extra presses during a turn, and for 5 s after it, are ignored.
+- If a square stays unreadable (?) for 15 s, it is treated as taken and the
+  best readable square is played instead of timing out.
+- Aiming that fails before the trigger moves is retried. A trigger press
+  that was interrupted is never repeated (a second dart voids the turn).
+- At 55 s the turret stops trying so it can never fire late.
+
+Safety
+- Safe pose on start-up, on Esc, on Ctrl+C, on any error and when the
+  camera disconnects. The program then stops.
+- The emergency stop switch that cuts blaster power is hardware and must
+  be wired separately.
+
+Logs
+- Every turn is appended to logs/turns-YYYYMMDD.csv: side, board seen,
+  square chosen (1-9), seconds from button to fire, attempts, and result
+  (FIRED, PRESS_INTERRUPTED, TIMEOUT, CAMERA_LOST). Commit these after
+  the tournament; the rules require them.
